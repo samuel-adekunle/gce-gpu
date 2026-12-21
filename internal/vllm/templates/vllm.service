@@ -1,0 +1,25 @@
+[Unit]
+Description=vLLM OpenAI-compatible server (vllm-lab)
+Documentation=https://docs.vllm.ai/
+Requires=docker.service
+Wants=network-online.target tailscaled.service
+After=docker.service network-online.target tailscaled.service
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Resolves the Tailscale IPv4 into /run/vllm-net.env; vllm-run exec publishes
+# port 8000 on that address and 127.0.0.1 only, never 0.0.0.0.
+ExecStartPre=/usr/local/lib/vllm-lab/vllm-run net-env
+# Reads /etc/vllm/{image,model,api}.env and injects VLLM_API_KEY into the container.
+ExecStart=/usr/local/lib/vllm-lab/vllm-run exec
+ExecStop=/usr/bin/docker stop -t 25 vllm
+ExecStopPost=-/usr/bin/docker rm -f vllm
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=300
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

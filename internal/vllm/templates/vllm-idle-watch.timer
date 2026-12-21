@@ -1,0 +1,11 @@
+[Unit]
+Description=Sample vLLM activity every minute for the idle poweroff watchdog
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=vllm-idle-watch.service
+
+[Install]
+WantedBy=timers.target

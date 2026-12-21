@@ -1,0 +1,9 @@
+[Unit]
+Description=Power off the vllm-lab VM after sustained vLLM idleness
+After=vllm.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/vllm/idle-watch.env
+ExecStart=/usr/local/bin/vllm-idle-watch
+Nice=5
