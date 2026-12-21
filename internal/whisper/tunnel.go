@@ -62,6 +62,7 @@ func (a *App) startTunnel(ctx context.Context, zone, bindIP string) error {
 		"--project=" + a.ProjectID,
 		"--zone=" + zone,
 		"--tunnel-through-iap",
+		"--quiet",
 		"--", "-T", "-N",
 		"-o", "ExitOnForwardFailure=yes",
 		"-o", "ServerAliveInterval=30",

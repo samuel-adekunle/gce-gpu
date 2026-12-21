@@ -171,6 +171,7 @@ func (a *App) tailscaleJoin(ctx context.Context, authKey string) error {
 }
 
 func (a *App) verifyTSPeerTag(ctx context.Context) error {
+	var lastOffline bool
 	for i := 0; i < 24; i++ {
 		st, err := a.localTSStatus(ctx)
 		if err != nil {
@@ -181,10 +182,16 @@ func (a *App) verifyTSPeerTag(ctx context.Context) error {
 			if !slices.Contains(peer.Tags, tsTag) {
 				return fmt.Errorf("%s joined the tailnet with tags %v, expected %s; use an auth key scoped to %s (vLLM was not started)", a.VMName, peer.Tags, tsTag, tsTag)
 			}
-			a.infof("%s is on the tailnet as %v with %v", a.VMName, peer.IPs, peer.Tags)
-			return nil
+			if peer.Online {
+				a.infof("%s is online on the tailnet as %v with %v", a.VMName, peer.IPs, peer.Tags)
+				return nil
+			}
+			lastOffline = true
 		}
 		a.sleep(5 * time.Second)
+	}
+	if lastOffline {
+		return fmt.Errorf("%s appeared on the tailnet but did not come online within 120 s; vLLM was not started", a.VMName)
 	}
 	return fmt.Errorf("%s did not appear as a tailnet peer within 120 s; vLLM was not started (check the auth key and tailnet policy)", a.VMName)
 }

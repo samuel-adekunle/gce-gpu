@@ -146,7 +146,7 @@ func NewApp(opts Options) (*App, error) {
 		}
 	}
 	diskGB := 150
-	if raw := getenv("DISK_GB"); raw != "" {
+	if raw := firstNonEmpty(getenv("DISK_GB"), state["DISK_GB"]); raw != "" {
 		v, err := strconv.Atoi(raw)
 		if err != nil {
 			return nil, fmt.Errorf("invalid DISK_GB %q: %w", raw, err)
@@ -335,9 +335,10 @@ func (a *App) saveState(model, provisioning string) error {
 	if provisioning == "" {
 		provisioning = firstNonEmpty(a.StateProv, "STANDARD")
 	}
-	return gce.SaveState(a.StateFile, []string{"ZONE", "MACHINE_TYPE", "MODEL", "PROVISIONING"}, map[string]string{
+	return gce.SaveState(a.StateFile, []string{"ZONE", "MACHINE_TYPE", "DISK_GB", "MODEL", "PROVISIONING"}, map[string]string{
 		"ZONE":         a.Zone,
 		"MACHINE_TYPE": a.MachineType,
+		"DISK_GB":      strconv.Itoa(a.DiskGB),
 		"MODEL":        model,
 		"PROVISIONING": provisioning,
 	})
@@ -970,13 +971,17 @@ func (a *App) cmdCreate(ctx context.Context, args []string) error {
 func (a *App) enforceIsolation(ctx context.Context, stopVLLMOnFail bool) error {
 	if err := a.verifyTSPeerTag(ctx); err != nil {
 		if stopVLLMOnFail {
-			_ = a.GCE.SSH(ctx, a.VMName, a.Zone, "sudo systemctl stop vllm.service")
+			if serr := a.GCE.SSH(ctx, a.VMName, a.Zone, "sudo systemctl stop vllm.service"); serr != nil {
+				return fmt.Errorf("%w (additionally failed to stop vllm.service: %v)", err, serr)
+			}
 		}
 		return err
 	}
 	if err := a.reversePathCheck(ctx); err != nil {
 		if stopVLLMOnFail {
-			_ = a.GCE.SSH(ctx, a.VMName, a.Zone, "sudo systemctl stop vllm.service")
+			if serr := a.GCE.SSH(ctx, a.VMName, a.Zone, "sudo systemctl stop vllm.service"); serr != nil {
+				return fmt.Errorf("%w (additionally failed to stop vllm.service: %v)", err, serr)
+			}
 		}
 		return err
 	}
@@ -1005,10 +1010,13 @@ func (a *App) cmdUp(ctx context.Context, args []string) error {
 	default:
 		return fmt.Errorf("%s is %s; wait for it to settle", a.VMName, status)
 	}
-	if err := a.waitForHealth(ctx, 900*time.Second); err != nil {
+	if err := a.GCE.WaitForSSH(ctx, a.VMName, a.Zone, 60, 5*time.Second); err != nil {
 		return err
 	}
 	if err := a.enforceIsolation(ctx, true); err != nil {
+		return err
+	}
+	if err := a.waitForHealth(ctx, 900*time.Second); err != nil {
 		return err
 	}
 	if err := a.pushIdleWatchBinary(ctx); err != nil {
@@ -1203,10 +1211,16 @@ func (a *App) cmdWake(ctx context.Context, args []string) error {
 	if err := a.saveState(a.StateModel, provisioning); err != nil {
 		return err
 	}
-	if err := a.waitForHealth(ctx, 1200*time.Second); err != nil {
+	if err := a.GCE.WaitForSSH(ctx, a.VMName, a.Zone, 60, 5*time.Second); err != nil {
 		return err
 	}
 	if err := a.enforceIsolation(ctx, true); err != nil {
+		return err
+	}
+	if err := a.waitForHealth(ctx, 1200*time.Second); err != nil {
+		return err
+	}
+	if err := a.pushIdleWatchBinary(ctx); err != nil {
 		return err
 	}
 	a.printKVLines(ctx)

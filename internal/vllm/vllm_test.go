@@ -222,7 +222,7 @@ func TestCreatePipesSecretsViaStdinAndSavesState0600(t *testing.T) {
 			case strings.Contains(joined, "instances describe"):
 				return execx.FakeResponse{
 					Err:    errors.New("exit status 1"),
-					Stderr: "was not found",
+					Stderr: "ERROR: The resource 'projects/test-project/zones/europe-west4-b/instances/gpu-lab' was not found",
 				}
 			case strings.Contains(joined, "ping -c 2 -W 2"):
 				// Reverse path must report BLOCKED explicitly.
@@ -518,12 +518,12 @@ func TestUpAndWakeEnforceIsolationAndStopVLLMOnFail(t *testing.T) {
 						joined := strings.Join(call.Args, " ")
 						switch {
 						case call.Name == "tailscale" && strings.Contains(joined, "status"):
-							return execx.FakeResponse{Stdout: []byte(`{"BackendState":"Running","Peer":{"p1":{"HostName":"gpu-lab","Tags":["tag:gpu-lab"],"TailscaleIPs":["100.64.0.9"]}}}`)}
+							return execx.FakeResponse{Stdout: []byte(`{"BackendState":"Running","Peer":{"p1":{"HostName":"gpu-lab","Online":true,"Tags":["tag:gpu-lab"],"TailscaleIPs":["100.64.0.9"]}}}`)}
 						case call.Name == "tailscale" && strings.Contains(joined, "ip -4"):
 							return execx.FakeResponse{Stdout: []byte("100.64.0.10\n")}
 						case strings.Contains(joined, "instances describe"):
 							if cmd == "wake" {
-								return execx.FakeResponse{Err: errors.New("exit status 1"), Stderr: "was not found"}
+								return execx.FakeResponse{Err: errors.New("exit status 1"), Stderr: "ERROR: The resource 'projects/p/zones/europe-west2-a/instances/gpu-lab' was not found"}
 							}
 							return execx.FakeResponse{Stdout: []byte(`{"name":"gpu-lab","status":"RUNNING"}`)}
 						case strings.Contains(joined, "snapshots list"):
@@ -563,7 +563,52 @@ func TestUpAndWakeEnforceIsolationAndStopVLLMOnFail(t *testing.T) {
 				if sawStop != tc.wantStopSvc {
 					t.Fatalf("sawStop=%v, want %v", sawStop, tc.wantStopSvc)
 				}
+				if cmd == "wake" && !tc.wantErr {
+					sawIdlePush := false
+					for _, c := range fake.SnapshotCalls() {
+						if strings.Contains(strings.Join(c.Args, " "), "/usr/local/bin/vllm-idle-watch") {
+							sawIdlePush = true
+						}
+					}
+					if !sawIdlePush {
+						t.Fatalf("expected wake to push vllm-idle-watch binary")
+					}
+				}
 			})
 		}
+	}
+
+	// Verify offline tailnet peer fails verifyTSPeerTag.
+	offlineFake := &execx.FakeRunner{
+		Handler: func(call execx.Call) execx.FakeResponse {
+			return execx.FakeResponse{Stdout: []byte(`{"BackendState":"Running","Peer":{"p1":{"HostName":"gpu-lab","Online":false,"Tags":["tag:gpu-lab"],"TailscaleIPs":["100.64.0.9"]}}}`)}
+		},
+	}
+	offlineApp, _, _ := newTestApp(t, offlineFake, nil)
+	if err := offlineApp.verifyTSPeerTag(context.Background()); err == nil || !strings.Contains(err.Error(), "online") {
+		t.Fatalf("expected offline peer error, got %v", err)
+	}
+}
+
+func TestSaveAndLoadDiskGB(t *testing.T) {
+	app, _, _ := newTestApp(t, &execx.FakeRunner{}, nil)
+	app.DiskGB = 220
+	if err := app.saveState("gemma4-12b-w4a16", "SPOT"); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := NewApp(Options{
+		Runner: &execx.FakeRunner{},
+		Getenv: func(k string) string {
+			if k == "VLLM_LAB_CONFIG_DIR" {
+				return app.ConfigDir
+			}
+			return ""
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.DiskGB != 220 {
+		t.Fatalf("reloaded DiskGB=%d, want 220", reloaded.DiskGB)
 	}
 }

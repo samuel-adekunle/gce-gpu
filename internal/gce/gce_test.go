@@ -155,6 +155,40 @@ func TestCreateInstanceFailsFastOnAuthError(t *testing.T) {
 	if got := len(fake.SnapshotCalls()); got != 1 {
 		t.Fatalf("expected fail-fast after 1 attempt, got %d", got)
 	}
+
+	// Unknown non-stockout error also fails fast.
+	unknownFake := &execx.FakeRunner{
+		Handler: func(call execx.Call) execx.FakeResponse {
+			return execx.FakeResponse{
+				Err:    errors.New("exit status 1"),
+				Stderr: "INTERNAL: transient backend rpc error",
+			}
+		},
+	}
+	unknownClient := NewClient(unknownFake, "/usr/bin/gcloud", testProjectID)
+	if _, err := unknownClient.CreateInstanceWithFallback(context.Background(), CreateSpec{
+		VMName:         "test-vm",
+		BootDiskSizeGB: 50,
+	}, DefaultCandidates(), nil); err == nil {
+		t.Fatal("expected error")
+	}
+	if got := len(unknownFake.SnapshotCalls()); got != 1 {
+		t.Fatalf("expected fail-fast on non-stockout error, got %d attempts", got)
+	}
+
+	// Project/zone not-found must NOT be classified as instance ErrNotFound.
+	projNotFound := &execx.FakeRunner{
+		Handler: func(call execx.Call) execx.FakeResponse {
+			return execx.FakeResponse{
+				Err:    errors.New("exit status 1"),
+				Stderr: "ERROR: The resource 'projects/bad-proj' was not found",
+			}
+		},
+	}
+	pnfClient := NewClient(projNotFound, "/usr/bin/gcloud", "bad-proj")
+	if _, err := pnfClient.DescribeInstance(context.Background(), "gpu-lab", "europe-west2-a"); err == nil || errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected non-ErrNotFound error for missing project, got %v", err)
+	}
 }
 
 func TestCreateInstanceRejectsSecretMetadata(t *testing.T) {

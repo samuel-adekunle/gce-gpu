@@ -64,11 +64,12 @@ func ResolveProjectID(ctx context.Context, runner execx.Runner, gcloudBin string
 		}
 	}
 	out, err := runner.Output(ctx, gcloudBin, "config", "get-value", "project", "--quiet")
-	if err == nil {
-		project := strings.TrimSpace(string(out))
-		if project != "" && project != "(unset)" {
-			return project, nil
-		}
+	if err != nil {
+		return "", fmt.Errorf("failed reading gcloud project config (set PROJECT_ID, GCP_PROJECT, or run 'gcloud config set project <id>'): %w", err)
+	}
+	project := strings.TrimSpace(string(out))
+	if project != "" && project != "(unset)" {
+		return project, nil
 	}
 	return "", errors.New("GCP project not set: set PROJECT_ID, GCP_PROJECT, or run 'gcloud config set project <id>'")
 }
@@ -348,11 +349,13 @@ func ShellJoin(args []string) string {
 }
 
 func isNotFoundError(err error) bool {
+	msg := err.Error()
 	var cmdErr *execx.CommandError
-	if errors.As(err, &cmdErr) && strings.Contains(cmdErr.Stderr, "was not found") {
-		return true
+	if errors.As(err, &cmdErr) && cmdErr.Stderr != "" {
+		msg = cmdErr.Stderr + " " + msg
 	}
-	return strings.Contains(err.Error(), "was not found")
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "/instances/") && strings.Contains(lower, "was not found")
 }
 
 // IsFatalCreateError reports whether a VM creation failure indicates a config,
@@ -626,7 +629,7 @@ func (c *Client) CreateInstanceWithFallback(
 		if err == nil {
 			return cand, nil
 		}
-		if ctx.Err() != nil || IsFatalCreateError(err) {
+		if ctx.Err() != nil || IsFatalCreateError(err) || !IsStockoutError(err) {
 			return ZoneCandidate{}, err
 		}
 		lastErr = err

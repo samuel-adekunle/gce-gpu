@@ -222,7 +222,7 @@ func TestUpZoneFailoverStdinSecretsAndStorytellerUpdate(t *testing.T) {
 			sawDockerSetup = true
 		}
 		if c.Name == "systemd-run" && strings.Contains(joined, "10.88.0.1:8090:127.0.0.1:8080") {
-			sawTunnelStart = true
+			sawTunnelStart = strings.Contains(joined, "--quiet")
 		}
 	}
 	if !sawT4Create || !sawServeBinStdin || !sawSecretStdin || !sawDockerSetup || !sawTunnelStart {
@@ -411,7 +411,7 @@ func TestDownErrorsPreserveStateAndUpValidatesBeforeCreate(t *testing.T) {
 			switch {
 			case strings.Contains(joined, "instances delete") && strings.Contains(joined, "europe-west2-a"):
 				deletedZones = append(deletedZones, "europe-west2-a")
-				return execx.FakeResponse{Err: errors.New("exit status 1"), Stderr: "was not found"}
+				return execx.FakeResponse{Err: errors.New("exit status 1"), Stderr: "ERROR: The resource 'projects/test-project/zones/europe-west2-a/instances/whisper-l4' was not found"}
 			case strings.Contains(joined, "instances delete") && strings.Contains(joined, "europe-west4-b"):
 				deletedZones = append(deletedZones, "europe-west4-b")
 				return execx.FakeResponse{}

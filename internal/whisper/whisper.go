@@ -26,6 +26,7 @@ const (
 )
 
 var safeModelRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+var safeAPIKeyRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 // ModelDownloadURL resolves a whisper.cpp model name (e.g. base.en, large-v3-turbo)
 // to its Hugging Face GGML download URL.
@@ -469,6 +470,9 @@ func (a *App) cmdUp(ctx context.Context, args []string) error {
 		return err
 	}
 
+	if !safeAPIKeyRe.MatchString(apiKey) {
+		return fmt.Errorf("API key in %s contains unsupported characters (expected [A-Za-z0-9._-]+)", a.KeyFile)
+	}
 	apiEnv := fmt.Sprintf("WHISPER_API_KEY=%s\n", apiKey)
 	if err := a.GCE.WriteRemoteFile(ctx, a.VMName, chosen.Zone, remoteAppDir+"/api.env", []byte(apiEnv), gce.RemoteFileOpts{
 		Mode:   "0600",
