@@ -89,6 +89,64 @@ func TestEnsureKeyFileMode0600(t *testing.T) {
 	}
 }
 
+func TestGenerateKeyAndWriteKeyFile(t *testing.T) {
+	if _, err := GenerateKey(0); err == nil {
+		t.Fatal("expected error for numBytes <= 0")
+	}
+	k1, err := GenerateKey(48)
+	if err != nil {
+		t.Fatalf("GenerateKey(48): %v", err)
+	}
+	k2, err := GenerateKey(48)
+	if err != nil {
+		t.Fatalf("second GenerateKey(48): %v", err)
+	}
+	if len(k1) != 64 || strings.ContainsAny(k1, "\r\n+/=") {
+		t.Fatalf("unexpected generated key format: len=%d", len(k1))
+	}
+	if k1 == k2 {
+		t.Fatal("expected distinct random keys")
+	}
+
+	dir := filepath.Join(t.TempDir(), "keys")
+	path := filepath.Join(dir, "api-key")
+	if err := WriteKeyFile(path, k1); err != nil {
+		t.Fatalf("WriteKeyFile create: %v", err)
+	}
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("Stat dir: %v", err)
+	}
+	if dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("dir mode = %o, want 0700", dirInfo.Mode().Perm())
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat file: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("file mode = %o, want 0600", info.Mode().Perm())
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if string(got) != k1 {
+		t.Fatalf("file content mismatch: len=%d want %d", len(got), len(k1))
+	}
+
+	if err := WriteKeyFile(path, k2); err != nil {
+		t.Fatalf("WriteKeyFile overwrite: %v", err)
+	}
+	got2, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile overwrite: %v", err)
+	}
+	if string(got2) != k2 {
+		t.Fatal("overwritten file content mismatch")
+	}
+}
+
 func TestCreateInstanceWithFallbackOnStockout(t *testing.T) {
 	fake := &execx.FakeRunner{
 		Handler: func(call execx.Call) execx.FakeResponse {

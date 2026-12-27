@@ -539,6 +539,10 @@ func TestUpAndWakeEnforceIsolationAndStopVLLMOnFail(t *testing.T) {
 				if err := os.MkdirAll(app.ConfigDir, 0o700); err != nil {
 					t.Fatal(err)
 				}
+				const hfToken = "hf_sync_test_token_123"
+				if err := os.WriteFile(app.HFTokenFile, []byte(hfToken+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 				fakeBin := filepath.Join(t.TempDir(), "gce-gpu")
 				if err := os.WriteFile(fakeBin, []byte("bin"), 0o755); err != nil {
 					t.Fatal(err)
@@ -554,18 +558,49 @@ func TestUpAndWakeEnforceIsolationAndStopVLLMOnFail(t *testing.T) {
 				if !tc.wantErr && err != nil {
 					t.Fatalf("unexpected error for %s/%s: %v", cmd, tc.name, err)
 				}
+				apiKeyBytes, readErr := os.ReadFile(app.APIKeyFile)
+				if readErr != nil {
+					t.Fatalf("read api-key: %v", readErr)
+				}
+				apiKey := strings.TrimSpace(string(apiKeyBytes))
+
 				sawStop := false
-				for _, c := range fake.SnapshotCalls() {
-					if strings.Contains(strings.Join(c.Args, " "), "sudo systemctl stop vllm.service") {
+				pushIdx := -1
+				restartIdx := -1
+				calls := fake.SnapshotCalls()
+				for i, c := range calls {
+					joined := strings.Join(c.Args, " ")
+					if strings.Contains(joined, apiKey) || strings.Contains(joined, hfToken) {
+						t.Fatalf("secret leaked in argv for %s/%s: %s", cmd, tc.name, joined)
+					}
+					if strings.Contains(joined, "sudo systemctl stop vllm.service") {
 						sawStop = true
+					}
+					if c.Method == "RunWithStdin" && strings.Contains(joined, "/etc/vllm/api.env") {
+						body := string(c.Stdin)
+						if strings.Contains(body, "VLLM_API_KEY="+apiKey) && strings.Contains(body, "HF_TOKEN="+hfToken) {
+							pushIdx = i
+						}
+					}
+					if strings.Contains(joined, "sudo systemctl restart vllm.service") {
+						restartIdx = i
 					}
 				}
 				if sawStop != tc.wantStopSvc {
 					t.Fatalf("sawStop=%v, want %v", sawStop, tc.wantStopSvc)
 				}
+				if tc.wantErr {
+					if pushIdx != -1 || restartIdx != -1 {
+						t.Fatalf("expected no api.env push or restart on isolation failure: pushIdx=%d restartIdx=%d", pushIdx, restartIdx)
+					}
+				} else {
+					if pushIdx == -1 || restartIdx == -1 || restartIdx <= pushIdx {
+						t.Fatalf("expected pushAPIEnv before systemctl restart for %s: pushIdx=%d restartIdx=%d", cmd, pushIdx, restartIdx)
+					}
+				}
 				if cmd == "wake" && !tc.wantErr {
 					sawIdlePush := false
-					for _, c := range fake.SnapshotCalls() {
+					for _, c := range calls {
 						if strings.Contains(strings.Join(c.Args, " "), "/usr/local/bin/vllm-idle-watch") {
 							sawIdlePush = true
 						}
@@ -588,6 +623,345 @@ func TestUpAndWakeEnforceIsolationAndStopVLLMOnFail(t *testing.T) {
 	if err := offlineApp.verifyTSPeerTag(context.Background()); err == nil || !strings.Contains(err.Error(), "online") {
 		t.Fatalf("expected offline peer error, got %v", err)
 	}
+}
+
+func TestRotateKey(t *testing.T) {
+	const (
+		oldKey  = "old_key_0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+		hfToken = "hf_rotate_secret_999"
+	)
+
+	writeInitialKey := func(t *testing.T, app *App) {
+		t.Helper()
+		if err := os.MkdirAll(app.ConfigDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(app.APIKeyFile, []byte(oldKey), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	assertKeyFileValid := func(t *testing.T, path string) string {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat %s: %v", path, err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("mode = %o, want 0600", info.Mode().Perm())
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		if len(data) != 64 || strings.ContainsAny(string(data), "\r\n") || !apiKeyRe.Match(data) {
+			t.Fatalf("invalid rotated key format: len=%d", len(data))
+		}
+		return string(data)
+	}
+
+	assertNoSecretLeaks := func(t *testing.T, calls []execx.Call, out, errBuf string, err error, secrets ...string) {
+		t.Helper()
+		for _, s := range secrets {
+			if s == "" {
+				continue
+			}
+			if strings.Contains(out, s) || strings.Contains(errBuf, s) || (err != nil && strings.Contains(err.Error(), s)) {
+				t.Fatalf("secret leaked in output or error")
+			}
+			for _, c := range calls {
+				if strings.Contains(strings.Join(c.Args, " "), s) {
+					t.Fatalf("secret leaked in CLI argv: %s %v", c.Name, c.Args)
+				}
+			}
+		}
+	}
+
+	t.Run("absent", func(t *testing.T) {
+		fake := &execx.FakeRunner{
+			Handler: func(call execx.Call) execx.FakeResponse {
+				joined := strings.Join(call.Args, " ")
+				switch {
+				case strings.Contains(joined, "instances describe"):
+					return execx.FakeResponse{Err: errors.New("exit status 1"), Stderr: "ERROR: The resource 'projects/test-project/zones/europe-west2-a/instances/gpu-lab' was not found"}
+				case strings.Contains(joined, "snapshots list"):
+					return execx.FakeResponse{Stdout: []byte(`[]`)}
+				default:
+					return execx.FakeResponse{}
+				}
+			},
+		}
+		app, out, errBuf := newTestApp(t, fake, nil)
+		writeInitialKey(t, app)
+		if err := app.Execute(context.Background(), []string{"rotate-key"}); err != nil {
+			t.Fatalf("rotate-key absent: %v", err)
+		}
+		newKey := assertKeyFileValid(t, app.APIKeyFile)
+		if newKey == oldKey {
+			t.Fatal("expected key to change")
+		}
+		if !strings.Contains(errBuf.String(), "vllm-lab create") {
+			t.Fatalf("expected vllm-lab create hint in stderr:\n%s", errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "{file:") || !strings.Contains(errBuf.String(), "opencode reload") {
+			t.Fatalf("expected OpenCode reminder in stderr:\n%s", errBuf.String())
+		}
+		for _, c := range fake.SnapshotCalls() {
+			if strings.Contains(strings.Join(c.Args, " "), "ssh") {
+				t.Fatalf("unexpected SSH call when absent: %v", c.Args)
+			}
+		}
+		assertNoSecretLeaks(t, fake.SnapshotCalls(), out.String(), errBuf.String(), nil, oldKey, newKey)
+	})
+
+	t.Run("terminated", func(t *testing.T) {
+		fake := &execx.FakeRunner{
+			Handler: func(call execx.Call) execx.FakeResponse {
+				joined := strings.Join(call.Args, " ")
+				switch {
+				case strings.Contains(joined, "instances describe"):
+					return execx.FakeResponse{Stdout: []byte(`{"name":"gpu-lab","status":"TERMINATED"}`)}
+				case strings.Contains(joined, "snapshots list"):
+					return execx.FakeResponse{Stdout: []byte(`[]`)}
+				default:
+					return execx.FakeResponse{}
+				}
+			},
+		}
+		app, out, errBuf := newTestApp(t, fake, nil)
+		writeInitialKey(t, app)
+		if err := app.Execute(context.Background(), []string{"rotate-key"}); err != nil {
+			t.Fatalf("rotate-key terminated: %v", err)
+		}
+		newKey := assertKeyFileValid(t, app.APIKeyFile)
+		if newKey == oldKey {
+			t.Fatal("expected key to change")
+		}
+		if !strings.Contains(errBuf.String(), "vllm-lab up") {
+			t.Fatalf("expected vllm-lab up hint in stderr:\n%s", errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "{file:") || !strings.Contains(errBuf.String(), "opencode reload") {
+			t.Fatalf("expected OpenCode reminder in stderr:\n%s", errBuf.String())
+		}
+		for _, c := range fake.SnapshotCalls() {
+			if strings.Contains(strings.Join(c.Args, " "), "ssh") {
+				t.Fatalf("unexpected SSH call when terminated: %v", c.Args)
+			}
+		}
+		assertNoSecretLeaks(t, fake.SnapshotCalls(), out.String(), errBuf.String(), nil, oldKey, newKey)
+	})
+
+	t.Run("running_with_snapshot_warning", func(t *testing.T) {
+		var pushedKey string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/health" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if r.URL.Path == "/v1/models" {
+				auth := r.Header.Get("Authorization")
+				if pushedKey != "" && auth == "Bearer "+pushedKey {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"data":[{"id":"gemma4-12b-w4a16"}]}`))
+					return
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+		host, port, _ := strings.Cut(strings.TrimPrefix(srv.URL, "http://"), ":")
+
+		fake := &execx.FakeRunner{
+			Handler: func(call execx.Call) execx.FakeResponse {
+				joined := strings.Join(call.Args, " ")
+				switch {
+				case strings.Contains(joined, "instances describe"):
+					return execx.FakeResponse{Stdout: []byte(`{"name":"gpu-lab","status":"RUNNING"}`)}
+				case strings.Contains(joined, "snapshots list"):
+					return execx.FakeResponse{Stdout: []byte(`[{"name":"vllm-lab-snap-20261220-120000"}]`)}
+				case call.Method == "RunWithStdin" && strings.Contains(joined, "/etc/vllm/api.env"):
+					for _, line := range strings.Split(string(call.Stdin), "\n") {
+						if v, ok := strings.CutPrefix(line, "VLLM_API_KEY="); ok {
+							pushedKey = v
+						}
+					}
+					return execx.FakeResponse{}
+				default:
+					return execx.FakeResponse{}
+				}
+			},
+		}
+		app, out, errBuf := newTestApp(t, fake, map[string]string{"TS_HOST": host, "LAB_PORT": port})
+		writeInitialKey(t, app)
+		if err := os.WriteFile(app.HFTokenFile, []byte(hfToken+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := app.Execute(context.Background(), []string{"rotate-key"}); err != nil {
+			t.Fatalf("rotate-key running: %v", err)
+		}
+		newKey := assertKeyFileValid(t, app.APIKeyFile)
+		if newKey == oldKey || newKey != pushedKey {
+			t.Fatalf("expected rotated local key to equal pushed key and differ from old")
+		}
+		if !strings.Contains(errBuf.String(), "WARN:") || !strings.Contains(errBuf.String(), "vllm-lab-snap-20261220-120000") {
+			t.Fatalf("expected snapshot warning in stderr:\n%s", errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "401") || !strings.Contains(errBuf.String(), "200") {
+			t.Fatalf("expected 401/200 verification message in stderr:\n%s", errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "{file:") || !strings.Contains(errBuf.String(), "opencode reload") {
+			t.Fatalf("expected OpenCode reminder in stderr:\n%s", errBuf.String())
+		}
+		var sawAPIEnv, sawRestart bool
+		for _, c := range fake.SnapshotCalls() {
+			joined := strings.Join(c.Args, " ")
+			if c.Method == "RunWithStdin" && strings.Contains(joined, "/etc/vllm/api.env") {
+				sawAPIEnv = strings.Contains(string(c.Stdin), "VLLM_API_KEY="+newKey) &&
+					strings.Contains(string(c.Stdin), "HF_TOKEN="+hfToken)
+			}
+			if strings.Contains(joined, "sudo systemctl restart vllm.service") {
+				sawRestart = true
+			}
+		}
+		if !sawAPIEnv || !sawRestart {
+			t.Fatalf("expected api.env push with HF_TOKEN and restart: apiEnv=%v restart=%v", sawAPIEnv, sawRestart)
+		}
+		assertNoSecretLeaks(t, fake.SnapshotCalls(), out.String(), errBuf.String(), nil, oldKey, newKey, hfToken)
+	})
+
+	t.Run("running_push_failure_keeps_local_key", func(t *testing.T) {
+		var pushedKey string
+		fake := &execx.FakeRunner{
+			Handler: func(call execx.Call) execx.FakeResponse {
+				joined := strings.Join(call.Args, " ")
+				switch {
+				case strings.Contains(joined, "instances describe"):
+					return execx.FakeResponse{Stdout: []byte(`{"name":"gpu-lab","status":"RUNNING"}`)}
+				case strings.Contains(joined, "snapshots list"):
+					return execx.FakeResponse{Stdout: []byte(`[]`)}
+				case call.Method == "RunWithStdin" && strings.Contains(joined, "/etc/vllm/api.env"):
+					for _, line := range strings.Split(string(call.Stdin), "\n") {
+						if v, ok := strings.CutPrefix(line, "VLLM_API_KEY="); ok {
+							pushedKey = v
+						}
+					}
+					return execx.FakeResponse{Err: errors.New("iap ssh failed")}
+				default:
+					return execx.FakeResponse{}
+				}
+			},
+		}
+		app, out, errBuf := newTestApp(t, fake, nil)
+		writeInitialKey(t, app)
+		err := app.Execute(context.Background(), []string{"rotate-key"})
+		if err == nil || !strings.Contains(err.Error(), "local key unchanged") {
+			t.Fatalf("expected push failure error keeping local key, got %v", err)
+		}
+		got, _ := os.ReadFile(app.APIKeyFile)
+		if string(got) != oldKey {
+			t.Fatal("local api-key was modified despite push failure")
+		}
+		for _, c := range fake.SnapshotCalls() {
+			if strings.Contains(strings.Join(c.Args, " "), "systemctl restart") {
+				t.Fatal("should not restart vllm.service on push failure")
+			}
+		}
+		assertNoSecretLeaks(t, fake.SnapshotCalls(), out.String(), errBuf.String(), err, oldKey, pushedKey)
+	})
+
+	t.Run("running_local_write_failure_rolls_back_remote", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0500 does not prevent writes as root")
+		}
+		var pushedKeys []string
+		fake := &execx.FakeRunner{
+			Handler: func(call execx.Call) execx.FakeResponse {
+				joined := strings.Join(call.Args, " ")
+				switch {
+				case strings.Contains(joined, "instances describe"):
+					return execx.FakeResponse{Stdout: []byte(`{"name":"gpu-lab","status":"RUNNING"}`)}
+				case strings.Contains(joined, "snapshots list"):
+					return execx.FakeResponse{Stdout: []byte(`[]`)}
+				case call.Method == "RunWithStdin" && strings.Contains(joined, "/etc/vllm/api.env"):
+					for _, line := range strings.Split(string(call.Stdin), "\n") {
+						if v, ok := strings.CutPrefix(line, "VLLM_API_KEY="); ok {
+							pushedKeys = append(pushedKeys, v)
+						}
+					}
+					return execx.FakeResponse{}
+				case strings.Contains(joined, "systemctl restart"):
+					return execx.FakeResponse{Err: errors.New("unexpected restart after local write failure")}
+				default:
+					return execx.FakeResponse{}
+				}
+			},
+		}
+		app, out, errBuf := newTestApp(t, fake, nil)
+		writeInitialKey(t, app)
+		if err := os.Chmod(app.ConfigDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(app.ConfigDir, 0o700) })
+
+		err := app.Execute(context.Background(), []string{"rotate-key"})
+		if err == nil || !strings.Contains(err.Error(), "rolled back remote") {
+			t.Fatalf("expected rollback error, got %v", err)
+		}
+		if len(pushedKeys) != 2 || pushedKeys[0] == oldKey || pushedKeys[1] != oldKey {
+			t.Fatalf("expected [newKey, oldKey] pushes, got %d pushes (rollback match=%v)", len(pushedKeys), len(pushedKeys) == 2 && pushedKeys[1] == oldKey)
+		}
+		got, _ := os.ReadFile(app.APIKeyFile)
+		if string(got) != oldKey {
+			t.Fatal("local api-key should remain unchanged")
+		}
+		for _, c := range fake.SnapshotCalls() {
+			if strings.Contains(strings.Join(c.Args, " "), "systemctl restart") {
+				t.Fatal("should not restart vllm.service after local write failure")
+			}
+		}
+		secrets := append([]string{oldKey}, pushedKeys...)
+		assertNoSecretLeaks(t, fake.SnapshotCalls(), out.String(), errBuf.String(), err, secrets...)
+	})
+
+	t.Run("running_verify_failure_no_secret_leak", func(t *testing.T) {
+		var pushedKey string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Intentionally return 200 even for old key to trigger auth verification failure.
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		host, port, _ := strings.Cut(strings.TrimPrefix(srv.URL, "http://"), ":")
+
+		fake := &execx.FakeRunner{
+			Handler: func(call execx.Call) execx.FakeResponse {
+				joined := strings.Join(call.Args, " ")
+				switch {
+				case strings.Contains(joined, "instances describe"):
+					return execx.FakeResponse{Stdout: []byte(`{"name":"gpu-lab","status":"RUNNING"}`)}
+				case strings.Contains(joined, "snapshots list"):
+					return execx.FakeResponse{Stdout: []byte(`[]`)}
+				case call.Method == "RunWithStdin" && strings.Contains(joined, "/etc/vllm/api.env"):
+					for _, line := range strings.Split(string(call.Stdin), "\n") {
+						if v, ok := strings.CutPrefix(line, "VLLM_API_KEY="); ok {
+							pushedKey = v
+						}
+					}
+					return execx.FakeResponse{}
+				default:
+					return execx.FakeResponse{}
+				}
+			},
+		}
+		app, out, errBuf := newTestApp(t, fake, map[string]string{"TS_HOST": host, "LAB_PORT": port})
+		writeInitialKey(t, app)
+		err := app.Execute(context.Background(), []string{"rotate-key"})
+		if err == nil || !strings.Contains(err.Error(), "401") {
+			t.Fatalf("expected HTTP 401 verification error, got %v", err)
+		}
+		assertNoSecretLeaks(t, fake.SnapshotCalls(), out.String(), errBuf.String(), err, oldKey, pushedKey)
+	})
 }
 
 func TestSaveAndLoadDiskGB(t *testing.T) {

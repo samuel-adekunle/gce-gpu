@@ -710,14 +710,35 @@ func (a *App) startVLLMAndReport(ctx context.Context, timeout time.Duration) err
 	return nil
 }
 
-func (a *App) openCodeHint(served string) {
+func (a *App) displayAPIKeyPath() string {
 	home, _ := os.UserHomeDir()
 	displayKey := a.APIKeyFile
 	if home != "" && strings.HasPrefix(displayKey, home) {
 		displayKey = "~" + strings.TrimPrefix(displayKey, home)
 	}
+	return displayKey
+}
+
+func (a *App) probeModelsStatus(ctx context.Context, bearerKey string) (int, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	url := fmt.Sprintf("http://%s:%s/v1/models", a.TSHost, a.LabPort)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	if err != nil {
+		return 0, fmt.Errorf("build /v1/models request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+bearerKey)
+	resp, err := a.HTTPClient.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("request %s failed: %w", url, err)
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode, nil
+}
+
+func (a *App) openCodeHint(served string) {
 	fmt.Fprintf(a.Stderr, "\nOpenCode: providers.vllm.settings.baseURL = http://%s:%s/v1\n", a.TSHost, a.LabPort)
-	fmt.Fprintf(a.Stderr, "          apiKey = {file:%s}\n", displayKey)
+	fmt.Fprintf(a.Stderr, "          apiKey = {file:%s}\n", a.displayAPIKeyPath())
 	fmt.Fprintf(a.Stderr, "          run:  opencode run --model vllm/%s \"...\"\n", served)
 	fmt.Fprintln(a.Stderr, "Stop for the night with 'vllm-lab down'; tear down on Sunday with 'vllm-lab destroy'.")
 }
@@ -796,6 +817,11 @@ func (a *App) Execute(ctx context.Context, args []string) error {
 			return err
 		}
 		return a.cmdDestroy(ctx, rest)
+	case "rotate-key":
+		if err := a.ensureProject(ctx); err != nil {
+			return err
+		}
+		return a.cmdRotateKey(ctx, rest)
 	case "status":
 		if err := a.ensureProject(ctx); err != nil {
 			return err
@@ -999,6 +1025,10 @@ func (a *App) cmdUp(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	apiKey, err := a.ensureAPIKey()
+	if err != nil {
+		return err
+	}
 	switch status {
 	case "RUNNING":
 		a.infof("%s is already running", a.VMName)
@@ -1014,6 +1044,12 @@ func (a *App) cmdUp(ctx context.Context, args []string) error {
 		return err
 	}
 	if err := a.enforceIsolation(ctx, true); err != nil {
+		return err
+	}
+	if err := a.pushAPIEnv(ctx, apiKey); err != nil {
+		return err
+	}
+	if err := a.GCE.SSH(ctx, a.VMName, a.Zone, "sudo systemctl restart vllm.service"); err != nil {
 		return err
 	}
 	if err := a.waitForHealth(ctx, 900*time.Second); err != nil {
@@ -1190,6 +1226,10 @@ func (a *App) cmdWake(ctx context.Context, args []string) error {
 	if snap == "" {
 		return fmt.Errorf("no %s-* snapshot found; use 'vllm-lab create'", snapshotPrefix)
 	}
+	apiKey, err := a.ensureAPIKey()
+	if err != nil {
+		return err
+	}
 	a.infof("restoring disk %s from %s in %s", a.VMName, snap, a.Zone)
 	if err := a.GCE.CreateDiskFromSnapshot(ctx, a.VMName, a.Zone, snap, "pd-balanced", a.DiskGB, "vllm-lab=1"); err != nil {
 		return err
@@ -1215,6 +1255,12 @@ func (a *App) cmdWake(ctx context.Context, args []string) error {
 		return err
 	}
 	if err := a.enforceIsolation(ctx, true); err != nil {
+		return err
+	}
+	if err := a.pushAPIEnv(ctx, apiKey); err != nil {
+		return err
+	}
+	if err := a.GCE.SSH(ctx, a.VMName, a.Zone, "sudo systemctl restart vllm.service"); err != nil {
 		return err
 	}
 	if err := a.waitForHealth(ctx, 1200*time.Second); err != nil {
@@ -1341,6 +1387,120 @@ func (a *App) cmdDestroy(ctx context.Context, args []string) error {
 		a.warnf("the next 'vllm-lab create' will refuse to run until the stale tailnet device is removed")
 	}
 	return nil
+}
+
+func (a *App) cmdRotateKey(ctx context.Context, args []string) error {
+	if len(args) != 0 {
+		return errors.New("rotate-key takes no arguments")
+	}
+	if err := a.requireBins(); err != nil {
+		return err
+	}
+	status, err := a.GCE.InstanceStatus(ctx, a.VMName, a.Zone)
+	if err != nil {
+		return err
+	}
+	snaps, err := a.GCE.ListSnapshots(ctx, fmt.Sprintf("name~^%s", snapshotPrefix))
+	if err != nil {
+		return err
+	}
+	if len(snaps) > 0 {
+		names := make([]string, len(snaps))
+		for i, s := range snaps {
+			names[i] = s.Name
+		}
+		a.warnf("existing snapshot(s) [%s] still contain the pre-rotation /etc/vllm/api.env on disk; 'vllm-lab wake' will resync /etc/vllm/api.env on boot, or remove old snapshots with 'vllm-lab destroy'", strings.Join(names, ", "))
+	}
+
+	newKey, err := gce.GenerateKey(48)
+	if err != nil {
+		return err
+	}
+	if len(newKey) != 64 || !apiKeyRe.MatchString(newKey) {
+		return errors.New("generated API key failed format check")
+	}
+	displayKey := a.displayAPIKeyPath()
+	remind := func() {
+		a.infof("OpenCode reads {file:%s} dynamically; run 'opencode reload' if a session cached the previous key", displayKey)
+	}
+
+	switch status {
+	case "ABSENT":
+		if err := gce.WriteKeyFile(a.APIKeyFile, newKey); err != nil {
+			return err
+		}
+		if len(snaps) > 0 {
+			a.infof("rotated %s; %s is absent (sleeping on snapshot %s) -- the next 'vllm-lab wake' or 'vllm-lab create' will push /etc/vllm/api.env", displayKey, a.VMName, snaps[0].Name)
+		} else {
+			a.infof("rotated %s; %s is absent -- the next 'vllm-lab create' will push /etc/vllm/api.env", displayKey, a.VMName)
+		}
+		remind()
+		return nil
+	case "TERMINATED", "STOPPED", "SUSPENDED":
+		if err := gce.WriteKeyFile(a.APIKeyFile, newKey); err != nil {
+			return err
+		}
+		a.infof("rotated %s; %s is %s -- the next 'vllm-lab up' will push /etc/vllm/api.env", displayKey, a.VMName, status)
+		remind()
+		return nil
+	case "RUNNING":
+		var oldKey string
+		data, err := os.ReadFile(a.APIKeyFile)
+		if err == nil {
+			oldKey = strings.TrimRight(string(data), "\r\n")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("read current %s: %w", a.APIKeyFile, err)
+		}
+		for oldKey != "" && newKey == oldKey {
+			newKey, err = gce.GenerateKey(48)
+			if err != nil {
+				return err
+			}
+		}
+		if err := a.pushAPIEnv(ctx, newKey); err != nil {
+			return fmt.Errorf("push new /etc/vllm/api.env (local key unchanged): %w", err)
+		}
+		if err := gce.WriteKeyFile(a.APIKeyFile, newKey); err != nil {
+			if oldKey != "" {
+				if rbErr := a.pushAPIEnv(ctx, oldKey); rbErr != nil {
+					return fmt.Errorf("failed writing %s AND failed rolling back remote /etc/vllm/api.env (remote has new key; fix permissions and re-run 'vllm-lab rotate-key'): write=%v; rollback=%v", a.APIKeyFile, err, rbErr)
+				}
+				return fmt.Errorf("failed writing %s (rolled back remote /etc/vllm/api.env): %w", a.APIKeyFile, err)
+			}
+			return fmt.Errorf("failed writing %s after updating remote /etc/vllm/api.env (fix permissions and re-run 'vllm-lab rotate-key'): %w", a.APIKeyFile, err)
+		}
+		if err := a.GCE.SSH(ctx, a.VMName, a.Zone, "sudo systemctl restart vllm.service"); err != nil {
+			return fmt.Errorf("local %s and remote /etc/vllm/api.env updated, but restarting vllm.service failed (run 'vllm-lab ssh -- sudo systemctl restart vllm.service'): %w", displayKey, err)
+		}
+		if err := a.waitForHealth(ctx, 900*time.Second); err != nil {
+			return fmt.Errorf("local %s and remote /etc/vllm/api.env updated, but vLLM did not become healthy: %w", displayKey, err)
+		}
+		if oldKey != "" {
+			oldCode, err := a.probeModelsStatus(ctx, oldKey)
+			if err != nil {
+				return fmt.Errorf("verify old key rejected on /v1/models: %w", err)
+			}
+			if oldCode != http.StatusUnauthorized {
+				return fmt.Errorf("old key expected HTTP 401 on /v1/models, got %d", oldCode)
+			}
+		}
+		newCode, err := a.probeModelsStatus(ctx, newKey)
+		if err != nil {
+			return fmt.Errorf("verify new key accepted on /v1/models: %w", err)
+		}
+		if newCode != http.StatusOK {
+			return fmt.Errorf("new key expected HTTP 200 on /v1/models, got %d", newCode)
+		}
+		if oldKey != "" {
+			a.infof("rotated %s and verified /v1/models (old key -> 401, new key -> 200)", displayKey)
+		} else {
+			a.infof("rotated %s and verified /v1/models (new key -> 200)", displayKey)
+		}
+		remind()
+		return nil
+	default:
+		return fmt.Errorf("%s is %s; wait for it to settle before rotating the API key", a.VMName, status)
+	}
 }
 
 func (a *App) cmdStatus(ctx context.Context, args []string) error {
@@ -1623,14 +1783,15 @@ func (a *App) printUsage(w io.Writer) {
   create [--spot|--on-demand] [--model %s] [--machine g2-standard-4]
          [--zone ZONE] [--disk-gb N] [--max-run-duration auto|none|4h]
                        Create the VM, bootstrap it, join the tailnet, start vLLM.
-  up                   Start the stopped VM and wait for vLLM.
+  up                   Start the stopped VM, sync /etc/vllm/api.env, and wait for vLLM.
   down                 Stop the VM overnight (disk kept).
   switch <model> [-- <vllm flags>]
                        Swap model or flags on the running VM and restart vLLM.
   sleep                Snapshot the disk, then delete VM and disk.
   wake [--spot|--on-demand] [--zone ZONE] [--max-run-duration auto|none|4h]
-                       Recreate the VM from the newest snapshot.
+                       Recreate the VM from the newest snapshot and sync /etc/vllm/api.env.
   destroy [--yes]      Delete VM, disk and all %s-* snapshots ($0/mo).
+  rotate-key           Rotate VLLM_API_KEY (live push, restart, and 401/200 verify when running).
   status               GCE state, time left before the max-run-duration stop, vLLM health.
   ssh [-- <cmd>]       IAP SSH to the VM.
   metrics              Summarise vLLM Prometheus metrics over Tailscale.

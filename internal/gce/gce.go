@@ -843,6 +843,35 @@ func SaveState(filePath string, orderedKeys []string, kv map[string]string) erro
 	return writeFileAtomic(filePath, buf.Bytes(), 0o600)
 }
 
+// GenerateKey generates a random URL-safe base64 key from numBytes random bytes
+// with no trailing newline (for numBytes == 48, returns 64 chars of [A-Za-z0-9_-]).
+func GenerateKey(numBytes int) (string, error) {
+	if numBytes <= 0 {
+		return "", fmt.Errorf("numBytes must be positive, got %d", numBytes)
+	}
+	raw := make([]byte, numBytes)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+// WriteKeyFile atomically writes key to filePath with 0600 permissions inside a 0700 directory.
+func WriteKeyFile(filePath, key string) error {
+	dir := filepath.Dir(filePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if info, err := os.Stat(dir); err != nil {
+		return err
+	} else if info.Mode().Perm()&0o077 != 0 {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	return writeFileAtomic(filePath, []byte(key), 0o600)
+}
+
 // EnsureKeyFile ensures a random URL-safe base64 key exists at filePath with 0600 mode.
 // It returns the key and whether a new key was generated.
 func EnsureKeyFile(filePath string, numBytes int) (string, bool, error) {
@@ -863,12 +892,11 @@ func EnsureKeyFile(filePath string, numBytes int) (string, bool, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", false, err
 	}
-	raw := make([]byte, numBytes)
-	if _, err := rand.Read(raw); err != nil {
+	key, err := GenerateKey(numBytes)
+	if err != nil {
 		return "", false, err
 	}
-	key := base64.RawURLEncoding.EncodeToString(raw)
-	if err := writeFileAtomic(filePath, []byte(key), 0o600); err != nil {
+	if err := WriteKeyFile(filePath, key); err != nil {
 		return "", false, err
 	}
 	return key, true, nil
