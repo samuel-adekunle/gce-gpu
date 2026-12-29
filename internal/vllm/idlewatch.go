@@ -16,7 +16,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -245,11 +244,7 @@ func fileAtimeSeconds(path string) (float64, error) {
 	if err != nil {
 		return 0, err
 	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return float64(info.ModTime().UnixNano()) / 1e9, nil
-	}
-	return float64(st.Atim.Sec) + float64(st.Atim.Nsec)/1e9, nil
+	return statAtimeSeconds(info), nil
 }
 
 // KeepaliveActive returns true when the keepalive file exists and is empty,
