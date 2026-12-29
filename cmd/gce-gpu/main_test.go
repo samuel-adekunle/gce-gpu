@@ -9,11 +9,11 @@ import (
 
 func TestDispatchArgv0AndSubcommands(t *testing.T) {
 	cases := []struct {
-		name        string
-		argv        []string
-		wantTarget  string
-		wantArgs    []string
-		wantCode    int
+		name       string
+		argv       []string
+		wantTarget string
+		wantArgs   []string
+		wantCode   int
 	}{
 		{
 			name:       "symlink vllm-lab",

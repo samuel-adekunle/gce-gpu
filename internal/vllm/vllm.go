@@ -56,56 +56,56 @@ type ModelPreset struct {
 
 // App encapsulates vllm-lab configuration and injectable dependencies.
 type App struct {
-	ConfigDir       string
-	StateFile       string
-	APIKeyFile      string
-	TSAuthKeyFile   string
-	HFTokenFile     string
-	TSAPIKeyFile    string
-	ProjectID       string
-	Zone            string
-	VMName          string
-	MachineType     string
-	DiskGB          int
-	MaxRunDuration  string
-	ImageFamily     string
-	ImageProject    string
-	GcloudBin       string
-	VLLMImageTag    string
-	TSHost          string
-	LabPort         string
-	DefaultModel    string
-	StateModel      string
-	StateProv       string
-	TSAPIBaseURL    string
-	ExecutablePath  string
-	Runner          execx.Runner
-	GCE             *gce.Client
-	HTTPClient      *http.Client
-	Stdout          io.Writer
-	Stderr          io.Writer
-	Stdin           io.Reader
-	Getenv          func(string) string
-	Sleep           func(time.Duration)
-	Now             func() time.Time
-	PromptSecret    func(prompt string) (string, error)
-	IsInteractive   func() bool
-	SkipBinCheck    bool
-	Templates       fs.FS
+	ConfigDir      string
+	StateFile      string
+	APIKeyFile     string
+	TSAuthKeyFile  string
+	HFTokenFile    string
+	TSAPIKeyFile   string
+	ProjectID      string
+	Zone           string
+	VMName         string
+	MachineType    string
+	DiskGB         int
+	MaxRunDuration string
+	ImageFamily    string
+	ImageProject   string
+	GcloudBin      string
+	VLLMImageTag   string
+	TSHost         string
+	LabPort        string
+	DefaultModel   string
+	StateModel     string
+	StateProv      string
+	TSAPIBaseURL   string
+	ExecutablePath string
+	Runner         execx.Runner
+	GCE            *gce.Client
+	HTTPClient     *http.Client
+	Stdout         io.Writer
+	Stderr         io.Writer
+	Stdin          io.Reader
+	Getenv         func(string) string
+	Sleep          func(time.Duration)
+	Now            func() time.Time
+	PromptSecret   func(prompt string) (string, error)
+	IsInteractive  func() bool
+	SkipBinCheck   bool
+	Templates      fs.FS
 }
 
 // Options configures NewApp with optional overrides for tests.
 type Options struct {
-	Runner        execx.Runner
-	HTTPClient    *http.Client
-	Stdout        io.Writer
-	Stderr        io.Writer
-	Stdin         io.Reader
-	Getenv        func(string) string
-	Sleep         func(time.Duration)
-	Now           func() time.Time
-	PromptSecret  func(prompt string) (string, error)
-	IsInteractive func() bool
+	Runner         execx.Runner
+	HTTPClient     *http.Client
+	Stdout         io.Writer
+	Stderr         io.Writer
+	Stdin          io.Reader
+	Getenv         func(string) string
+	Sleep          func(time.Duration)
+	Now            func() time.Time
+	PromptSecret   func(prompt string) (string, error)
+	IsInteractive  func() bool
 	SkipBinCheck   bool
 	ExecutablePath string
 }

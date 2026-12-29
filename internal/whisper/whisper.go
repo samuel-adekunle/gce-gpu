@@ -69,11 +69,11 @@ type App struct {
 
 // Options configures NewApp with optional overrides for tests.
 type Options struct {
-	Runner       execx.Runner
-	HTTPClient   *http.Client
-	Stdout       io.Writer
-	Stderr       io.Writer
-	Getenv       func(string) string
+	Runner         execx.Runner
+	HTTPClient     *http.Client
+	Stdout         io.Writer
+	Stderr         io.Writer
+	Getenv         func(string) string
 	Sleep          func(time.Duration)
 	SkipBinCheck   bool
 	ExecutablePath string
